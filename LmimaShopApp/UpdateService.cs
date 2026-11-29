@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -17,7 +17,7 @@ using Serilog;
 namespace LmimaShopApp
 {
     /// <summary>
-    /// التحديث التلقائي من إصدارات GitHub (مستودع خاص):
+    /// التحديث التلقائي من إصدارات GitHub (مستودع عام، بدون مفتاح):
     /// - البرنامج: يُنزَّل ملف LmimaShopApp-win-x64.zip ويُتحقق من بصمته SHA-256، ثم يُثبَّت بعد موافقة المستخدم
     ///   مع نسخة احتياطية لقاعدة البيانات وللملفات القديمة. لا يُلمس settings.json ولا ProductImages ولا السجلات.
     /// - تطبيق الهاتف: يُنزَّل LmimaShop.apk تلقائياً ويقدمه الخادم المحلي للهواتف عبر /api/version و /LmimaShop.apk.
@@ -114,6 +114,44 @@ namespace LmimaShopApp
 
         #endregion
 
+        #region Post-update health check
+
+        private static string HealthFilePath(string version) => Path.Combine(UpdatesDir, $"healthy_{version}");
+        private static string RolledBackFile => Path.Combine(UpdatesDir, "rolled_back.txt");
+
+        /// <summary>
+        /// يُستدعى بعد أن يعمل البرنامج بشكل طبيعي لبضع ثوانٍ. سكربت التحديث ينتظر هذه الإشارة،
+        /// وإن أُغلق الإصدار الجديد قبلها يُعاد الإصدار السابق تلقائياً.
+        /// </summary>
+        public static void MarkStartupHealthy()
+        {
+            try
+            {
+                Directory.CreateDirectory(UpdatesDir);
+                File.WriteAllText(HealthFilePath(AppVersion.Current), DateTime.Now.ToString("O"));
+            }
+            catch (Exception ex)
+            {
+                Log.Warning("Could not write update health marker: {Msg}", ex.Message);
+            }
+
+            // إن أُرجع تحديث فاشل، نُعلم المستخدم مرة واحدة ولا نعرض نفس الإصدار عليه تلقائياً مرة أخرى
+            try
+            {
+                if (File.Exists(RolledBackFile))
+                {
+                    string failed = File.ReadAllText(RolledBackFile).Trim();
+                    File.Delete(RolledBackFile);
+                    _declinedVersion = failed;
+                    Log.Warning("Update {Version} was rolled back after a failed start", failed);
+                    ShowMessage($"تعذر تشغيل الإصدار {failed} بعد التحديث، فتمت إعادة الإصدار السابق تلقائياً.\nبياناتك لم تتأثر. يمكنك المحاولة لاحقاً من الإعدادات ← عن البرنامج.", MessageBoxImage.Warning);
+                }
+            }
+            catch { }
+        }
+
+        #endregion
+
         public static void StartBackgroundChecks()
         {
             if (_timer != null) return;
@@ -130,7 +168,11 @@ namespace LmimaShopApp
         /// </summary>
         public static async Task CheckForUpdatesAsync(bool interactive)
         {
-            if (!await _checkLock.WaitAsync(0)) return;
+            if (!await _checkLock.WaitAsync(0))
+            {
+                if (interactive) ShowMessage("فحص التحديثات جارٍ حالياً، حاول بعد لحظات.", MessageBoxImage.Information);
+                return;
+            }
             try
             {
                 if (!IsConfigured)
@@ -245,15 +287,44 @@ namespace LmimaShopApp
             return map;
         }
 
+        /// <summary>
+        /// تنزيل ملف من الإصدار مع إعادة المحاولة (اتصال المحل قد ينقطع) وكتابته في ملف مؤقت ثم نقله،
+        /// حتى لا يبقى ملف ناقص باسم الملف النهائي.
+        /// </summary>
         private static async Task DownloadAssetAsync(HttpClient http, ReleaseAsset asset, string destination)
         {
-            using var req = new HttpRequestMessage(HttpMethod.Get, asset.ApiUrl);
-            req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
-            using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
-            resp.EnsureSuccessStatusCode();
-            await using var src = await resp.Content.ReadAsStreamAsync();
-            await using var dst = File.Create(destination);
-            await src.CopyToAsync(dst);
+            string part = destination + ".part";
+            Exception? last = null;
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    using (var req = new HttpRequestMessage(HttpMethod.Get, asset.ApiUrl))
+                    {
+                        req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/octet-stream"));
+                        using var resp = await http.SendAsync(req, HttpCompletionOption.ResponseHeadersRead);
+                        resp.EnsureSuccessStatusCode();
+                        await using var src = await resp.Content.ReadAsStreamAsync();
+                        await using var dst = File.Create(part);
+                        await src.CopyToAsync(dst);
+                    }
+                    if (asset.Size > 0 && new FileInfo(part).Length != asset.Size)
+                        throw new IOException($"حجم الملف {asset.Name} غير مكتمل");
+                    File.Move(part, destination, true);
+                    return;
+                }
+                catch (Exception ex) when (attempt < 3)
+                {
+                    last = ex;
+                    Log.Warning("Download of {Asset} failed (attempt {Attempt}): {Msg}", asset.Name, attempt, ex.Message);
+                    await Task.Delay(TimeSpan.FromSeconds(10 * attempt));
+                }
+                finally
+                {
+                    try { if (File.Exists(part)) File.Delete(part); } catch { }
+                }
+            }
+            throw last ?? new IOException("Download failed");
         }
 
         private static void VerifyChecksum(string file, string assetName, Dictionary<string, string> checksums)
@@ -316,12 +387,12 @@ namespace LmimaShopApp
                 throw new InvalidOperationException("حزمة التحديث لا تحتوي على LmimaShopApp.exe");
 
             // حماية إضافية: الحزمة يجب ألا تستبدل بيانات المتجر
-            foreach (var f in new[] { "settings.json", "LmimaShop.apk", "LmimaShop.apk.json" })
+            foreach (var f in new[] { "settings.json", "appsettings.json", "LmimaShop.apk", "LmimaShop.apk.json" })
             {
                 string p = Path.Combine(stagedDir, f);
                 if (File.Exists(p)) File.Delete(p);
             }
-            foreach (var d in new[] { "ProductImages", "Logs", "MobileSync" })
+            foreach (var d in new[] { "ProductImages", "Logs", "MobileSync", "GoogleDrive_Sync", "Backups" })
             {
                 string p = Path.Combine(stagedDir, d);
                 if (Directory.Exists(p)) Directory.Delete(p, true);
@@ -362,6 +433,21 @@ namespace LmimaShopApp
 
         private static void InstallStagedUpdate(string version, string stagedDir)
         {
+            // 0. مجلد البرنامج يجب أن يكون قابلاً للكتابة (المثبّت يمنح هذه الصلاحية؛ نسخة منسوخة يدوياً إلى Program Files لا تملكها)
+            string appDirCheck = AppDomain.CurrentDomain.BaseDirectory;
+            try
+            {
+                string probe = Path.Combine(appDirCheck, ".write_test");
+                File.WriteAllText(probe, "ok");
+                File.Delete(probe);
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    "لا توجد صلاحية الكتابة في مجلد البرنامج:\n" + appDirCheck +
+                    "\n\nثبّت آخر إصدار مرة واحدة باستعمال LmimaShopSetup.exe من صفحة الإصدارات، وبعدها يعمل التحديث التلقائي.", ex);
+            }
+
             // 1. نسخة احتياطية لقاعدة البيانات قبل أي تغيير (إلزامية)
             string backupFolder = BackupService.GetConfiguredBackupPath();
             if (string.IsNullOrWhiteSpace(backupFolder) || backupFolder.Contains("لم يتم تحديد")) backupFolder = Path.Combine(AppDataDir, "Backups");
@@ -384,7 +470,8 @@ namespace LmimaShopApp
                 FileName = "powershell.exe",
                 Arguments = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{script}\" " +
                             $"-ProcessId {Environment.ProcessId} -Source \"{stagedDir}\" -Target \"{appDir}\" " +
-                            $"-Backup \"{oldFilesBackup}\" -Exe \"{exePath}\" -Log \"{logFile}\"",
+                            $"-Backup \"{oldFilesBackup}\" -Exe \"{exePath}\" -Log \"{logFile}\" " +
+                            $"-Version \"{version}\" -HealthFile \"{HealthFilePath(version)}\"",
                 UseShellExecute = false,
                 CreateNoWindow = true
             };
@@ -399,16 +486,25 @@ namespace LmimaShopApp
     [string]$Target,
     [string]$Backup,
     [string]$Exe,
-    [string]$Log
+    [string]$Log,
+    [string]$Version,
+    [string]$HealthFile
 )
 function Write-Log($m) { Add-Content -Path $Log -Value ((Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + '  ' + $m) -Encoding UTF8 }
-Write-Log ""Update started: $Source -> $Target""
+function Restore-Previous {
+    Write-Log 'Restoring previous version'
+    Get-Process -Name 'LmimaShopApp' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    robocopy $Backup $Target /E /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null
+    Write-Log ""Restore finished (robocopy $LASTEXITCODE)""
+}
+Write-Log ""Update to $Version started: $Source -> $Target""
 try { Wait-Process -Id $ProcessId -Timeout 90 -ErrorAction SilentlyContinue } catch {}
 Start-Sleep -Seconds 1
 
 # Files and folders that belong to the shop and must never be touched
-$keepDirs  = @('ProductImages', 'Logs', 'MobileSync', 'Backups')
-$keepFiles = @('settings.json', 'LmimaShop.apk', 'LmimaShop.apk.json')
+$keepDirs  = @('ProductImages', 'Logs', 'MobileSync', 'GoogleDrive_Sync', 'Backups')
+$keepFiles = @('settings.json', 'appsettings.json', 'LmimaShop.apk', 'LmimaShop.apk.json', 'unins*.exe', 'unins*.dat')
 
 robocopy $Target $Backup /E /R:2 /W:1 /NFL /NDL /NJH /NJS /XD $keepDirs | Out-Null
 if ($LASTEXITCODE -ge 8) { Write-Log ""Backup of old files failed ($LASTEXITCODE); update cancelled""; Start-Process $Exe; exit 1 }
@@ -416,12 +512,37 @@ if ($LASTEXITCODE -ge 8) { Write-Log ""Backup of old files failed ($LASTEXITCODE
 robocopy $Source $Target /E /R:5 /W:2 /NFL /NDL /NJH /NJS /XD $keepDirs /XF $keepFiles | Out-Null
 $code = $LASTEXITCODE
 if ($code -ge 8) {
-    Write-Log ""Copy failed ($code); restoring previous version""
-    robocopy $Backup $Target /E /R:5 /W:2 /NFL /NDL /NJH /NJS | Out-Null
-} else {
-    Write-Log 'Update applied successfully'
+    Write-Log ""Copy failed ($code)""
+    Restore-Previous
+    Start-Process $Exe
+    exit 1
 }
-Start-Process $Exe
+Write-Log 'Files copied; starting new version and waiting for health signal'
+
+# The new version writes $HealthFile once it has been running normally for a few seconds.
+# If it exits before that, the update is rolled back automatically.
+Remove-Item $HealthFile -ErrorAction SilentlyContinue
+$p = Start-Process $Exe -PassThru
+$deadline = (Get-Date).AddSeconds(150)
+while ((Get-Date) -lt $deadline) {
+    if (Test-Path $HealthFile) { break }
+    if ($p.HasExited) { break }
+    Start-Sleep -Seconds 2
+}
+if (Test-Path $HealthFile) {
+    Write-Log ""Update to $Version applied successfully""
+    Remove-Item $Source -Recurse -Force -ErrorAction SilentlyContinue
+    # keep only the two most recent backups of old program files
+    Get-ChildItem (Split-Path $Backup) -Directory -Filter 'previous_*' | Sort-Object Name -Descending | Select-Object -Skip 2 |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+} elseif ($p.HasExited) {
+    Write-Log ""New version exited early (code $($p.ExitCode)); rolling back""
+    Restore-Previous
+    Set-Content -Path (Join-Path (Split-Path $Log) 'rolled_back.txt') -Value $Version -Encoding UTF8
+    Start-Process $Exe
+} else {
+    Write-Log 'No health signal but the new version is still running; keeping it'
+}
 ";
 
         private static void ShowMessage(string text, MessageBoxImage icon)

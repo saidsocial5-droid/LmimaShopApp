@@ -115,12 +115,26 @@ namespace LmimaShopApp
         public SettingsWindow()
         {
             InitializeComponent();
+            txtAboutVersion.Text = "الإصدار: v" + AppVersion.Current;
             LoadSettings();
             Loaded += UserControl_Loaded;
 
             // ربط حقل الباركود والبحث بمحول اللغة الفرنسي للباركود
             KeyboardLayoutHelper.BindToTextBox(txtBarcodeProductSearch);
             KeyboardLayoutHelper.BindToTextBox(txtBarcodeCode);
+        }
+
+        private async void BtnCheckUpdates_Click(object sender, RoutedEventArgs e)
+        {
+            btnCheckUpdates.IsEnabled = false;
+            try
+            {
+                await UpdateService.CheckForUpdatesAsync(interactive: true);
+            }
+            finally
+            {
+                btnCheckUpdates.IsEnabled = true;
+            }
         }
 
         private void LoadSettings()

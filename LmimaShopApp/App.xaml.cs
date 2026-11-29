@@ -79,6 +79,12 @@ namespace LmimaShopApp
             {
                 Serilog.Log.Error(ex, "Failed starting background services (mobile server / sync / updates)");
             }
+
+            // إشارة "البرنامج يعمل بشكل طبيعي" لسكربت التحديث (وإلا يُرجع الإصدار السابق تلقائياً)
+            var healthTimer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(15) };
+            healthTimer.Tick += (s, a) => { healthTimer.Stop(); UpdateService.MarkStartupHealthy(); };
+            healthTimer.Start();
+
             base.OnStartup(e);
         }
 
